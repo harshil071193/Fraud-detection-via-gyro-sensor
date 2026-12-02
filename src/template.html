@@ -52,6 +52,7 @@
       <a href="#completeness">Missing data</a>
       <a href="#circle">Circle around car</a>
       <a href="#motion">Motion</a>
+      <a href="#driving">Driving events</a>
       <a href="#captures">Per photo</a>
       <a href="#interior">Interior</a>
       <a href="#accuracy">Implementation accuracy</a>
@@ -158,6 +159,19 @@
             <div class="chart-box"><canvas id="chartHeadingB"></canvas></div>
           </div>
         </div>
+      </section>
+
+      <section id="driving">
+        <h2>Harsh brake, harsh corner, accident</h2>
+        <p class="lead">
+          Read from the same log. A harsh brake is a forward slowdown of at least 3.2 m/s² held for 0.6 s, and GPS
+          speed must fall by at least 1 m/s in that window. A harsh corner is sideways acceleration of at least 3 m/s²
+          for 0.4 s, or a vertical yaw of at least 0.5 rad/s for 0.4 s, while GPS speed is at least 7 km/h. An accident
+          is a 4 g spike in total acceleration after the GPS speed in the previous 5 s was at least 15 km/h. Phone
+          shakes and parked drops stay off this list. Forward and sideways use the GPS course, because the phone axes
+          are not the car's axes.
+        </p>
+        <div id="drivingEvents"></div>
       </section>
 
       <section id="captures">

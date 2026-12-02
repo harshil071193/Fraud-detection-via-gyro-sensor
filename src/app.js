@@ -335,6 +335,7 @@
     renderCompleteness(a, b);
     renderCircle(a, b);
     renderMotion(a, b);
+    renderDriving(a, b);
     renderCaptures(a, b);
     renderInterior(a, b);
     renderAccuracy(a, b);
@@ -928,6 +929,50 @@
         }),
       });
     });
+  }
+
+  // ---------- driving events ----------
+  const kmh = (mps) => (finite(mps) ? mps * 3.6 : NaN);
+
+  function renderDriving(a, b) {
+    const card = (res, slot) => {
+      const d = res.driving || { brakes: [], corners: [], accidents: [], phoneTurns: 0 };
+      const rows = [
+        ...d.accidents.map((e) => ({
+          lvl: 'bad',
+          kind: 'Accident',
+          t: e.t,
+          text: `${e.peakG.toFixed(1)} g at ${fmt(e.t, 1, ' s')}. GPS speed in the previous 5 s reached ${fmt(kmh(e.speedBefore), 0, ' km/h')}.`,
+        })),
+        ...d.brakes.map((e) => ({
+          lvl: 'warn',
+          kind: 'Harsh brake',
+          t: e.t,
+          text: `${e.peak.toFixed(1)} m/s² forward for ${e.duration.toFixed(1)} s from ${fmt(e.t, 1, ' s')}. GPS speed ${fmt(kmh(e.speedBefore), 0, ' km/h')} → ${fmt(kmh(e.speedAfter), 0, ' km/h')}.`,
+        })),
+        ...d.corners.map((e) => ({
+          lvl: 'warn',
+          kind: 'Harsh corner',
+          t: e.t,
+          text: `${e.via === 'yaw' ? 'Yaw' : e.via === 'both' ? 'Sideways and yaw' : 'Sideways'} for ${e.duration.toFixed(1)} s from ${fmt(e.t, 1, ' s')}. Side ${fmt(e.peakLat, 1, ' m/s²')}, yaw ${fmt(e.peakYaw, 2, ' rad/s')}, GPS ${fmt(kmh(e.speed), 0, ' km/h')}.`,
+        })),
+      ].sort((x, y) => x.t - y.t);
+      const counts = `${d.brakes.length} brake · ${d.corners.length} corner · ${d.accidents.length} accident`;
+      const body = rows.length
+        ? `<table><tbody>${rows
+            .map(
+              (r) =>
+                `<tr><td><span class="badge ${r.lvl}">${esc(r.kind)}</span></td><td>${esc(r.text)}</td></tr>`,
+            )
+            .join('')}</tbody></table>`
+        : '<p class="hint">No harsh brake, harsh corner, or accident in this log.</p>';
+      const turns = d.phoneTurns
+        ? `<p class="hint">${d.phoneTurns} fast yaw turn${d.phoneTurns === 1 ? '' : 's'} while GPS speed was under 7 km/h. Counted as phone handling, not a driving corner.</p>`
+        : '';
+      const units = d.unitBug ? '<p class="hint">Acceleration in this log used the old Android scale and was converted back to m/s².</p>' : '';
+      return `<div class="card"><h3><span class="col-${slot}">${slot.toUpperCase()}</span> ${esc(state.names[slot])}</h3><p>${counts}</p>${body}${turns}${units}</div>`;
+    };
+    $('drivingEvents').innerHTML = card(a, 'a') + card(b, 'b');
   }
 
   // ---------- per-capture tables ----------

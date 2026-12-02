@@ -968,6 +968,246 @@
     };
   }
 
+  // ---------- driving events ----------
+  // Phone axes are not the car's axes. Linear acceleration is turned into east/north
+  // using gravity (down) and the orientation quaternion, then split into forward and
+  // sideways using the GPS course. GPS speed in these logs is metres per second.
+  const DRIVING = {
+    brakeMs2: 3.2,
+    brakeMinS: 0.6,
+    brakeDropMs: 1,
+    cornerLatMs2: 3,
+    cornerMinS: 0.4,
+    yawRadS: 0.5,
+    yawMinS: 0.4,
+    courseMinSpeed: 2,
+    accidentG: 4,
+    accidentMinSpeed: 15 / 3.6,
+    accidentLookbackS: 5,
+    gpsMatchS: 2.5,
+    poseMatchS: 0.15,
+    runGapS: 0.25,
+  };
+
+  function rotateDeviceToEnu(qx, qy, qz, qw, v, frame) {
+    const tx = 2 * (qy * v.z - qz * v.y);
+    const ty = 2 * (qz * v.x - qx * v.z);
+    const tz = 2 * (qx * v.y - qy * v.x);
+    const rx = v.x + qw * tx + (qy * tz - qz * ty);
+    const ry = v.y + qw * ty + (qz * tx - qx * tz);
+    const rz = v.z + qw * tz + (qx * ty - qy * tx);
+    if (frame === 'NWU') return { east: -ry, north: rx, up: rz };
+    return { east: rx, north: ry, up: rz };
+  }
+
+  function horizontalDevice(lin, grav) {
+    const gmag = Math.hypot(grav.x, grav.y, grav.z);
+    if (!(gmag > 0.5)) return null;
+    const gx = grav.x / gmag;
+    const gy = grav.y / gmag;
+    const gz = grav.z / gmag;
+    const proj = lin.x * gx + lin.y * gy + lin.z * gz;
+    return { x: lin.x - proj * gx, y: lin.y - proj * gy, z: lin.z - proj * gz };
+  }
+
+  // Older Android logs stored acceleration as m/s² × g. Gravity itself was left in m/s²,
+  // and the linear channel is (stored total − true gravity).
+  function linearMps2(row, grav, unitBug) {
+    if (!unitBug) return { x: row.x, y: row.y, z: row.z };
+    if (!grav) return null;
+    return {
+      x: (row.x + grav.x) / G - grav.x,
+      y: (row.y + grav.y) / G - grav.y,
+      z: (row.z + grav.z) / G - grav.z,
+    };
+  }
+
+  function sustained(samples, minS, pick) {
+    const found = [];
+    let run = [];
+    const close = () => {
+      if (run.length && run[run.length - 1].t - run[0].t >= minS - 0.02) {
+        let peak = run[0];
+        run.forEach((s) => {
+          if (Math.abs(pick(s)) > Math.abs(pick(peak))) peak = s;
+        });
+        found.push({
+          t: run[0].t,
+          t1: run[run.length - 1].t,
+          duration: run[run.length - 1].t - run[0].t,
+          peak,
+        });
+      }
+      run = [];
+    };
+    samples.forEach((s) => {
+      const prev = run[run.length - 1];
+      if (prev && s.t - prev.t > DRIVING.runGapS) close();
+      run.push(s);
+    });
+    close();
+    return found;
+  }
+
+  function drivingEvents(streams, frame) {
+    const empty = { brakes: [], corners: [], accidents: [], phoneTurns: 0, unitBug: false, courseSamples: 0 };
+    const linearRows = streams.Accelerometer || [];
+    const totalRows = streams.TotalAcceleration || [];
+    const gravityRows = streams.Gravity || [];
+    const orientationRows = streams.Orientation || [];
+    const gyroRows = streams.Gyroscope || [];
+    const locations = (streams.Location || []).filter((r) => finite(r.speed));
+    const totMed = median(totalRows.map((r) => r.mag).filter(finite));
+    const unitBug = finite(totMed) && totMed > 30;
+    empty.unitBug = unitBug;
+    if (!linearRows.length && !totalRows.length) return empty;
+
+    const course = locations.filter((r) => r.speed >= DRIVING.courseMinSpeed && finite(r.bearing));
+    const samples = [];
+    linearRows.forEach((row) => {
+      if (![row.x, row.y, row.z].every(finite)) return;
+      const grav = nearest(gravityRows, row.t, DRIVING.poseMatchS);
+      const orient = nearest(orientationRows, row.t, DRIVING.poseMatchS);
+      const gyro = nearest(gyroRows, row.t, DRIVING.poseMatchS);
+      const lin = linearMps2(row, grav, unitBug);
+      if (!lin || !grav) return;
+      const horiz = horizontalDevice(lin, grav);
+      let east = NaN;
+      let north = NaN;
+      let longitudinal = NaN;
+      let lateral = NaN;
+      let speed = NaN;
+      if (horiz && orient && [orient.qx, orient.qy, orient.qz, orient.qw].every(finite)) {
+        const world = rotateDeviceToEnu(orient.qx, orient.qy, orient.qz, orient.qw, horiz, frame);
+        east = world.east;
+        north = world.north;
+        const fix = nearest(course, row.t, DRIVING.gpsMatchS);
+        if (fix) {
+          const bearing = (fix.bearing * Math.PI) / 180;
+          const forwardEast = Math.sin(bearing);
+          const forwardNorth = Math.cos(bearing);
+          longitudinal = east * forwardEast + north * forwardNorth;
+          lateral = east * Math.cos(bearing) + north * -Math.sin(bearing);
+          speed = fix.speed;
+        }
+      }
+      const gmag = Math.hypot(grav.x, grav.y, grav.z) || 1;
+      const yaw = gyro && [gyro.x, gyro.y, gyro.z].every(finite) ? (gyro.x * grav.x + gyro.y * grav.y + gyro.z * grav.z) / gmag : NaN;
+      samples.push({ t: row.t, longitudinal, lateral, yaw, speed, moving: finite(speed) && speed >= DRIVING.courseMinSpeed });
+    });
+    empty.courseSamples = samples.filter((s) => finite(s.longitudinal)).length;
+
+    const speedAt = (t) => {
+      const fix = nearest(locations, t, DRIVING.gpsMatchS);
+      return fix ? fix.speed : NaN;
+    };
+    const minSpeed = (t0, t1) => {
+      const rows = locations.filter((r) => r.t >= t0 - 0.5 && r.t <= t1 + 2);
+      return rows.length ? minOf(rows.map((r) => r.speed)) : NaN;
+    };
+    const maxSpeedBefore = (t) => {
+      const rows = locations.filter((r) => r.t <= t + 0.2 && r.t >= t - DRIVING.accidentLookbackS);
+      return rows.length ? maxOf(rows.map((r) => r.speed)) : NaN;
+    };
+
+    const brakes = sustained(
+      samples.filter((s) => finite(s.longitudinal) && s.longitudinal <= -DRIVING.brakeMs2),
+      DRIVING.brakeMinS,
+      (s) => s.longitudinal,
+    )
+      .map((run) => {
+        const before = speedAt(run.t);
+        const after = minSpeed(run.t, run.t1);
+        const drop = finite(before) && finite(after) ? before - after : NaN;
+        return {
+          t: run.t,
+          t1: run.t1,
+          duration: run.duration,
+          peak: -run.peak.longitudinal,
+          speedBefore: before,
+          speedAfter: after,
+          drop,
+        };
+      })
+      .filter((e) => e.speedBefore >= DRIVING.courseMinSpeed && e.drop >= DRIVING.brakeDropMs);
+
+    const sideways = sustained(
+      samples.filter((s) => s.moving && finite(s.lateral) && Math.abs(s.lateral) >= DRIVING.cornerLatMs2),
+      DRIVING.cornerMinS,
+      (s) => s.lateral,
+    ).map((run) => ({ ...run, via: 'sideways', peakLat: Math.abs(run.peak.lateral), peakYaw: Math.abs(run.peak.yaw) }));
+    const yaws = sustained(
+      samples.filter((s) => s.moving && finite(s.yaw) && Math.abs(s.yaw) >= DRIVING.yawRadS),
+      DRIVING.yawMinS,
+      (s) => s.yaw,
+    ).map((run) => ({ ...run, via: 'yaw', peakLat: Math.abs(run.peak.lateral), peakYaw: Math.abs(run.peak.yaw) }));
+    const phoneTurns = sustained(
+      samples.filter((s) => !s.moving && finite(s.yaw) && Math.abs(s.yaw) >= DRIVING.yawRadS),
+      DRIVING.yawMinS,
+      (s) => s.yaw,
+    ).length;
+
+    const cornerRuns = sideways.concat(yaws).sort((a, b) => a.t - b.t);
+    const corners = [];
+    cornerRuns.forEach((run) => {
+      const prev = corners[corners.length - 1];
+      if (prev && run.t <= prev.t1 + 0.3) {
+        prev.t1 = Math.max(prev.t1, run.t1);
+        prev.duration = prev.t1 - prev.t;
+        prev.peakLat = Math.max(prev.peakLat, run.peakLat || 0);
+        prev.peakYaw = Math.max(prev.peakYaw, run.peakYaw || 0);
+        if (prev.via !== run.via) prev.via = 'both';
+        return;
+      }
+      corners.push({
+        t: run.t,
+        t1: run.t1,
+        duration: run.duration,
+        peakLat: run.peakLat,
+        peakYaw: run.peakYaw,
+        via: run.via,
+        speed: speedAt(run.t),
+      });
+    });
+
+    const accidentThreshold = DRIVING.accidentG * G;
+    const scaledTotal = totalRows
+      .filter((r) => finite(r.mag))
+      .map((r) => ({ t: r.t, mag: unitBug ? r.mag / G : r.mag }));
+    const accidents = [];
+    let cluster = null;
+    const pushCluster = () => {
+      if (!cluster) return;
+      const speedBefore = maxSpeedBefore(cluster.tPeak);
+      if (speedBefore >= DRIVING.accidentMinSpeed) {
+        accidents.push({
+          t: cluster.t0,
+          t1: cluster.t1,
+          duration: cluster.t1 - cluster.t0,
+          peakG: cluster.peak / G,
+          speedBefore,
+        });
+      }
+      cluster = null;
+    };
+    scaledTotal.forEach((r) => {
+      if (r.mag < accidentThreshold) return;
+      if (!cluster || r.t - cluster.t1 > 1) {
+        pushCluster();
+        cluster = { t0: r.t, t1: r.t, peak: r.mag, tPeak: r.t };
+      } else {
+        cluster.t1 = r.t;
+        if (r.mag > cluster.peak) {
+          cluster.peak = r.mag;
+          cluster.tPeak = r.t;
+        }
+      }
+    });
+    pushCluster();
+
+    return { brakes, corners, accidents, phoneTurns, unitBug, courseSamples: empty.courseSamples };
+  }
+
   // ---------- main ----------
   function analyze(json, opts) {
     const options = opts || {};
@@ -1134,6 +1374,7 @@
     ca.atCaptures = capDiffs.length ? mean(capDiffs) : NaN;
     analysis.checks = accuracyChecks(analysis);
     analysis.fraud = fraudSignals(analysis);
+    analysis.driving = drivingEvents(streams, frame);
     analysis.warnings = logWarnings(analysis);
     return analysis;
   }
